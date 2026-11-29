@@ -3,16 +3,18 @@ import express from "express";
 import multer from "multer";
 import cors from "cors";
 import { GoogleGenAI, Type } from "@google/genai";
+import PDFDocument from "pdfkit";
+import { randomUUID } from "node:crypto";
 
 
 const PORT = process.env.PORT || 3000;
 const MODEL = process.env.GEMINI_MODEL || "gemini-3.7-flash";
 const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5MB
-// Model cadangan kalau model utama lagi overload (503). Pisahkan pakai koma di .env
 const FALLBACK_MODELS = (process.env.GEMINI_FALLBACK_MODELS || "gemini-3.6-flash,gemini-3.5-flash-lite")
   .split(",").map((m) => m.trim()).filter(Boolean);
-const MAX_RETRIES = 2; // percobaan ulang per model
-const AI_TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS) || 90_000; // 90 detik
+const MAX_RETRIES = 2; 
+const AI_TIMEOUT_MS = Number(process.env.AI_TIMEOUT_MS) || 90_000; 
+const REPORT_TTL_MS = 60 * 60 * 1000; 
 
 if (!process.env.GEMINI_API_KEY) {
   console.error("GEMINI_API_KEY belum di-set di .env");
@@ -228,6 +230,131 @@ async function analyzeCv(pdfBuffer, targetRole) {
 }
 
 
+// ================== FITUR: DOWNLOAD HASIL REVIEW (PDF) ==================
+const LEVEL_COLORS = { Penting: "#DC2626", Sedang: "#D97706", Ringan: "#059669" };
+const PAGE_LEFT = 50;
+const CONTENT_WIDTH = 495; // lebar A4 (595) - margin kiri-kanan (50 + 50)
+
+const str = (v, max = 1000) => String(v ?? "").slice(0, max);
+const strList = (v, maxItems = 20) => (Array.isArray(v) ? v.slice(0, maxItems).map((s) => str(s, 300)) : []);
+
+function ensureSpace(doc, needed = 80) {
+  if (doc.y > doc.page.height - doc.page.margins.bottom - needed) doc.addPage();
+}
+
+function sectionTitle(doc, title) {
+  ensureSpace(doc);
+  doc.moveDown(1).font("Helvetica-Bold").fontSize(14).fillColor("#4F46E5").text(title, PAGE_LEFT);
+  doc.moveDown(0.4).font("Helvetica").fontSize(11).fillColor("#111827");
+}
+
+function bulletList(doc, items) {
+  if (!items.length) {
+    doc.fillColor("#6B7280").text("-", PAGE_LEFT).fillColor("#111827");
+    return;
+  }
+  items.forEach((item) => doc.text(`•  ${item}`, PAGE_LEFT + 10, doc.y, { width: CONTENT_WIDTH - 10 }).moveDown(0.2));
+}
+
+function writeReport(doc, r) {
+  const breakdown = Array.isArray(r.breakdown) ? r.breakdown.slice(0, 10) : [];
+  const score = Number.isFinite(r.score) ? r.score : calculateScore(breakdown);
+
+  // Header
+  doc.font("Helvetica-Bold").fontSize(22).fillColor("#111827").text("Hasil Review CV", PAGE_LEFT);
+  doc.moveDown(0.3).font("Helvetica").fontSize(11).fillColor("#6B7280")
+    .text(`File: ${str(r.fileName, 150) || "-"}`)
+    .text(`Posisi target: ${str(r.role, 100) || "Umum"}`)
+    .text(`Tanggal: ${new Date().toLocaleDateString("id-ID", { dateStyle: "long" })}`);
+
+  // Skor utama
+  doc.moveDown(1).font("Helvetica-Bold").fontSize(36).fillColor("#4F46E5").text(`${score}/100`, PAGE_LEFT);
+  doc.font("Helvetica").fontSize(12).fillColor("#111827").text(str(r.scoreLabel, 100) || getScoreLabel(score));
+
+  // Breakdown + bar
+  sectionTitle(doc, "Rincian Skor");
+  breakdown.forEach((b) => {
+    ensureSpace(doc, 40);
+    const value = Math.max(0, Math.min(100, Number(b?.value) || 0));
+    const y = doc.y;
+    doc.text(str(b?.label, 80), PAGE_LEFT, y);
+    doc.text(`${value}/100`, PAGE_LEFT, y, { width: CONTENT_WIDTH, align: "right" });
+    const barY = doc.y + 3;
+    doc.rect(PAGE_LEFT, barY, CONTENT_WIDTH, 6).fill("#E5E7EB");
+    if (value > 0) doc.rect(PAGE_LEFT, barY, (CONTENT_WIDTH * value) / 100, 6).fill("#4F46E5");
+    doc.fillColor("#111827");
+    doc.y = barY + 14;
+  });
+
+  sectionTitle(doc, "Ringkasan");
+  doc.text(str(r.summary, 2000) || "-", PAGE_LEFT, doc.y, { width: CONTENT_WIDTH });
+
+  sectionTitle(doc, "Kelebihan CV");
+  bulletList(doc, strList(r.strengths));
+
+  sectionTitle(doc, "Saran Perbaikan");
+  const tips = Array.isArray(r.tips) ? r.tips.slice(0, 10) : [];
+  if (!tips.length) bulletList(doc, []);
+  tips.forEach((t) => {
+    ensureSpace(doc, 60);
+    const level = str(t?.level, 20);
+    doc.font("Helvetica-Bold").fillColor(LEVEL_COLORS[level] || "#111827")
+      .text(`[${level}] `, PAGE_LEFT, doc.y, { continued: true })
+      .fillColor("#111827").text(str(t?.title, 200));
+    doc.font("Helvetica").text(str(t?.body, 1000), PAGE_LEFT, doc.y, { width: CONTENT_WIDTH }).moveDown(0.6);
+  });
+
+  sectionTitle(doc, "Kata Kunci yang Ditemukan");
+  doc.text(strList(r.keywordsFound, 50).join(", ") || "-", PAGE_LEFT, doc.y, { width: CONTENT_WIDTH });
+
+  sectionTitle(doc, "Kata Kunci yang Belum Ada");
+  doc.text(strList(r.keywordsMissing, 50).join(", ") || "-", PAGE_LEFT, doc.y, { width: CONTENT_WIDTH });
+
+  sectionTitle(doc, "Scanner -CV by Raffy_samaa");
+  doc.text(strList(r.keywordsMissing, 28).join(", ") || "-", PAGE_LEFT, doc.y, { width: CONTENT_WIDTH });
+}
+
+
+const reportStore = new Map();
+
+function saveReport(result) {
+  const id = randomUUID();
+  reportStore.set(id, { result, expiresAt: Date.now() + REPORT_TTL_MS });
+  return id;
+}
+
+// Hapus hasil yang sudah kedaluwarsa tiap 10 menit
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, item] of reportStore) {
+    if (item.expiresAt < now) reportStore.delete(id);
+  }
+}, 10 * 60 * 1000).unref();
+
+// Pakai PUBLIC_BASE_URL di .env saat deploy (misal https://api.domainkamu.com)
+function getBaseUrl(req) {
+  return process.env.PUBLIC_BASE_URL?.replace(/\/$/, "") || `${req.protocol}://${req.get("host")}`;
+}
+
+// Link dari "downloadUrl" → langsung download PDF hasil review
+app.get("/api/cv/report/:id", (req, res) => {
+  const item = reportStore.get(req.params.id);
+  if (!item || item.expiresAt < Date.now()) {
+    reportStore.delete(req.params.id);
+    return res.status(404).json({ error: "Link download sudah kedaluwarsa, silakan scan ulang CV kamu." });
+  }
+
+  const r = item.result;
+  const baseName = str(r.fileName, 100).replace(/\.pdf$/i, "").replace(/[^\w.-]+/g, "_") || "cv";
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `attachment; filename="review-${baseName}.pdf"`);
+
+  const doc = new PDFDocument({ size: "A4", margin: 50, info: { Title: "Hasil Review CV" } });
+  doc.pipe(res);
+  writeReport(doc, r);
+  doc.end();
+});
+
 app.post("/api/cv/review", upload.single("file"), async (req, res) => {
   console.log("[REQ] POST /api/cv/review masuk");
   try {
@@ -245,7 +372,7 @@ app.post("/api/cv/review", upload.single("file"), async (req, res) => {
     const aiResult = await analyzeCv(file.buffer, targetRole);
     const score = calculateScore(aiResult.breakdown);
 
-    return res.json({
+    const result = {
       fileName: file.originalname,
       role: targetRole || "Umum",
       score,
@@ -256,6 +383,13 @@ app.post("/api/cv/review", upload.single("file"), async (req, res) => {
       keywordsFound: aiResult.keywordsFound,
       keywordsMissing: aiResult.keywordsMissing,
       strengths: aiResult.strengths,
+    };
+
+    // Simpan hasil sementara, lalu kasih link download PDF-nya
+    const reportId = saveReport(result);
+    return res.json({
+      ...result,
+      downloadUrl: `${getBaseUrl(req)}/api/cv/report/${reportId}`,
     });
   } catch (err) {
     console.error("Error analisis CV:", err);

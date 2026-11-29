@@ -1,8 +1,8 @@
 {
   "name": "cv-atsbe",
   "version": "1.0.0",
-  "description": "",        
-  "main": "App.js",     
+  "description": "",
+  "main": "App.js",
   "scripts": {
     "start": "node App.js",
     "dev": "nodemon App.js"
@@ -16,7 +16,8 @@
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
-    "multer": "^2.5.0"
+    "multer": "^2.5.0",
+    "pdfkit": "^0.21.0"
   },
   "devDependencies": {
     "nodemon": "^3.1.14"
